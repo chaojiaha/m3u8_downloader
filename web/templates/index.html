@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>M3U8 视频下载器</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>M3U8 视频下载器</h1>
+            <button class="btn-settings" onclick="toggleSettings()">设置</button>
+        </header>
+
+        <!-- Settings Panel -->
+        <div id="settings-panel" class="settings-panel hidden">
+            <div class="form-group">
+                <label>代理地址</label>
+                <input type="text" id="proxy" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080">
+            </div>
+            <div class="form-group">
+                <label>User-Agent</label>
+                <input type="text" id="user-agent" placeholder="Mozilla/5.0 ...">
+            </div>
+            <button class="btn-save" onclick="saveSettings()">保存设置</button>
+        </div>
+
+        <!-- Download Form -->
+        <div class="download-form">
+            <div class="form-group">
+                <label>M3U8 地址 <span class="hint">（多行批量导入，每行一个 URL）</span></label>
+                <textarea id="url-input" rows="3" placeholder="https://example.com/video.m3u8&#10;支持多行，每行一个地址"></textarea>
+                <button class="btn-paste" onclick="pasteFromClipboard()">从剪贴板粘贴</button>
+            </div>
+            <div class="form-row">
+                <div class="form-group flex-1">
+                    <label>保存路径</label>
+                    <input type="text" id="save-dir" value="{{ default_dir }}">
+                </div>
+                <div class="form-group">
+                    <label>详细日志</label>
+                    <label class="toggle">
+                        <input type="checkbox" id="verbose-toggle">
+                        <span class="toggle-slider"></span>
+                    </label>
+                </div>
+            </div>
+            <div class="form-error hidden" id="form-error"></div>
+            <button id="btn-download" onclick="startDownload()">开始下载</button>
+        </div>
+
+        <!-- Active Tasks -->
+        <div class="tasks-section">
+            <h3>活跃任务 <span id="task-count" class="badge">0</span></h3>
+            <div id="tasks-list" class="tasks-list">
+                <p class="empty-hint">暂无活跃任务</p>
+            </div>
+        </div>
+
+        <!-- Log Panel -->
+        <div class="log-section">
+            <div class="log-header">
+                <h3>日志</h3>
+                <div class="log-controls">
+                    <select id="log-level" onchange="filterLogs()">
+                        <option value="all">全部</option>
+                        <option value="stage" selected>阶段级</option>
+                        <option value="detail">详细</option>
+                    </select>
+                    <label class="toggle small">
+                        <input type="checkbox" id="auto-scroll" checked>
+                        <span class="toggle-slider"></span>
+                    </label>
+                    <span class="toggle-label">自动滚动</span>
+                    <button class="btn-small" onclick="clearLogs()">清空</button>
+                </div>
+            </div>
+            <div id="log-panel" class="log-panel"></div>
+        </div>
+
+        <!-- History -->
+        <div class="history-section">
+            <h3>下载历史 <span id="history-count" class="badge">0</span></h3>
+            <div id="history-list" class="history-list">
+                <p class="empty-hint">暂无下载记录</p>
+            </div>
+        </div>
+    </div>
+
+    <!-- Preview Modal -->
+    <div id="preview-modal" class="modal hidden" onclick="closePreview()">
+        <div class="modal-content" onclick="event.stopPropagation()">
+            <button class="modal-close" onclick="closePreview()">&times;</button>
+            <video id="preview-video" controls></video>
+            <p id="preview-title" class="preview-title"></p>
+        </div>
+    </div>
+
+    <script>
+    // ===== State =====
+    const state = {
+        tasks: {},         // taskId -> { eventSource, progressQ, logQ }
+        logs: [],          // all log entries
+        verbose: false,
+    };
+
+    // ===== Utility =====
+    function esc(s) {
+        const d = document.createElement('div');
+        d.textContent = s;
+        return d.innerHTML;
+    }
+
+    function fmtSize(b) {
+        if (b < 1024) return b + ' B';
+        if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+        if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB';
+        return (b / 1073741824).toFixed(2) + ' GB';
+    }
+
+    function fmtDuration(s) {
+        if (!s) return '';
+        const m = Math.floor(s / 60);
+        const sec = Math.floor(s % 60);
+        return m > 0 ? `${m}分${sec}秒` : `${sec}秒`;
+    }
+
+    // ===== Settings =====
+    function toggleSettings() {
+        document.getElementById('settings-panel').classList.toggle('hidden');
+    }
+
+    function loadSettings() {
+        fetch('/api/settings').then(r => r.json()).then(s => {
+            document.getElementById('proxy').value = s.proxy || '';
+            document.getElementById('user-agent').value = s.user_agent || '';
+        });
+    }
+
+    function saveSettings() {
+        const data = {
+            proxy: document.getElementById('proxy').value.trim(),
+            user_agent: document.getElementById('user-agent').value.trim(),
+        };
+        fetch('/api/settings', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(data),
+        }).then(() => {
+            document.getElementById('settings-panel').classList.add('hidden');
+        });
+    }
+
+    // ===== Clipboard =====
+    function pasteFromClipboard() {
+        navigator.clipboard.readText().then(text => {
+            const ta = document.getElementById('url-input');
+            ta.value = (ta.value ? ta.value + '\n' : '') + text.trim();
+        }).catch(() => {
+            showFormError('无法读取剪贴板，请手动粘贴');
+        });
+    }
+
+    // Auto-detect M3U8 on focus
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) {
+            navigator.clipboard.readText().then(text => {
+                if (text && text.includes('.m3u8')) {
+                    const ta = document.getElementById('url-input');
+                    if (!ta.value.includes(text.trim())) {
+                        ta.value = (ta.value ? ta.value + '\n' : '') + text.trim();
+                    }
+                }
+            }).catch(() => {});
+        }
+    });
+
+    // ===== Download =====
+    function startDownload() {
+        const raw = document.getElementById('url-input').value.trim();
+        if (!raw) { showFormError('请输入 M3U8 地址'); return; }
+        const urls = raw.split('\n').map(u => u.trim()).filter(u => u);
+        const saveDir = document.getElementById('save-dir').value.trim();
+        const verbose = document.getElementById('verbose-toggle').checked;
+        hideFormError();
+
+        const btn = document.getElementById('btn-download');
+        btn.disabled = true;
+        btn.textContent = '提交中...';
+
+        fetch('/api/download', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ urls, save_dir: saveDir, verbose }),
+        })
+        .then(r => r.json())
+        .then(data => {
+            if (data.error) { showFormError(data.error); return; }
+            const ids = data.task_ids || [data.task_id];
+            ids.forEach(id => connectTask(id));
+            document.getElementById('url-input').value = '';
+        })
+        .catch(e => showFormError('请求失败: ' + e.message))
+        .finally(() => {
+            btn.disabled = false;
+            btn.textContent = '开始下载';
+        });
+    }
+
+    function connectTask(taskId) {
+        if (state.tasks[taskId]) return;
+        const es = new EventSource('/api/progress/' + taskId);
+        state.tasks[taskId] = { eventSource: es };
+
+        es.onmessage = function(e) {
+            const data = JSON.parse(e.data);
+            if (data.type === 'log') {
+                addLog(data.log);
+            } else {
+                updateTaskUI(data);
+                if (data.status === 'done' || data.status === 'error' || data.status === 'cancelled') {
+                    es.close();
+                    delete state.tasks[taskId];
+                    loadHistory();
+                }
+            }
+        };
+        es.onerror = () => {
+            es.close();
+            delete state.tasks[taskId];
+        };
+    }
+
+    // ===== Task UI =====
+    function updateTaskUI(data) {
+        const list = document.getElementById('tasks-list');
+        let card = document.getElementById('task-' + data.id);
+
+        if (data.status === 'done' || data.status === 'error' || data.status === 'cancelled') {
+            if (card) card.remove();
+            updateTaskCount();
+            return;
+        }
+
+        if (!card) {
+            card = document.createElement('div');
+            card.id = 'task-' + data.id;
+            card.className = 'task-card';
+            list.appendChild(card);
+            // Remove empty hint
+            const hint = list.querySelector('.empty-hint');
+            if (hint) hint.remove();
+        }
+
+        const pct = Math.round(data.progress || 0);
+        const title = data.title || data.url || data.id;
+        const detail = data.detail || '';
+        const speed = data.speed || '';
+        const eta = data.eta || '';
+
+        let controls = '';
+        if (data.status === 'downloading' || data.status === 'decrypting' || data.status === 'merging') {
+            controls = `<button class="btn-cancel" onclick="cancelTask('${data.id}')">取消</button>`;
+        }
+
+        card.innerHTML = `
+            <div class="task-header">
+                <span class="task-title">${esc(title)}</span>
+                ${controls}
+            </div>
+            <div class="progress-bar-container">
+                <div class="progress-bar" style="width:${pct}%"></div>
+            </div>
+            <div class="task-info">
+                <span>${esc(detail)}</span>
+                <span class="task-pct">${pct}%</span>
+            </div>
+        `;
+        updateTaskCount();
+    }
+
+    function updateTaskCount() {
+        const count = document.querySelectorAll('.task-card').length;
+        document.getElementById('task-count').textContent = count;
+    }
+
+    function cancelTask(taskId) {
+        fetch('/api/cancel/' + taskId, { method: 'POST' });
+    }
+
+    // ===== Logs =====
+    function addLog(entry) {
+        state.logs.push(entry);
+        renderLog(entry);
+    }
+
+    function renderLog(entry) {
+        const panel = document.getElementById('log-panel');
+        const level = document.getElementById('log-level').value;
+        if (level === 'stage' && entry.level !== 'STAGE' && entry.level !== 'ERROR' && entry.level !== 'WARN') return;
+        if (level === 'detail' && entry.level === 'RAW') return;
+
+        const div = document.createElement('div');
+        div.className = 'log-line log-' + entry.level.toLowerCase();
+        div.innerHTML = `<span class="log-time">${esc(entry.timestamp)}</span><span class="log-level">[${esc(entry.level)}]</span> <span class="log-msg">${esc(entry.message)}</span>`;
+        panel.appendChild(div);
+
+        if (document.getElementById('auto-scroll').checked) {
+            panel.scrollTop = panel.scrollHeight;
+        }
+    }
+
+    function filterLogs() {
+        const panel = document.getElementById('log-panel');
+        panel.innerHTML = '';
+        state.logs.forEach(entry => renderLog(entry));
+    }
+
+    function clearLogs() {
+        state.logs = [];
+        document.getElementById('log-panel').innerHTML = '';
+    }
+
+    // ===== History =====
+    function loadHistory() {
+        fetch('/api/history').then(r => r.json()).then(data => {
+            const records = data.records || [];
+            const list = document.getElementById('history-list');
+            document.getElementById('history-count').textContent = data.total || records.length;
+
+            if (!records.length) {
+                list.innerHTML = '<p class="empty-hint">暂无下载记录</p>';
+                return;
+            }
+
+            list.innerHTML = records.map(r => {
+                const statusClass = r.status === 'done' ? 'status-done' :
+                                   r.status === 'error' ? 'status-error' :
+                                   r.status === 'cancelled' ? 'status-cancelled' : 'status-active';
+                const statusText = r.status === 'done' ? '完成' :
+                                  r.status === 'error' ? '失败' :
+                                  r.status === 'cancelled' ? '已取消' : '下载中';
+                const size = r.file_size ? fmtSize(r.file_size) : '';
+                const dur = r.total_duration ? fmtDuration(r.total_duration) : '';
+
+                let actions = '';
+                if (r.status === 'done' && r.output_path) {
+                    actions = `<button class="btn-preview" onclick="previewVideo('${r.id}', '${esc(r.output_path)}')">预览</button>`;
+                }
+                actions += `<button class="btn-delete" onclick="deleteHistory('${r.id}')">删除</button>`;
+
+                return `<div class="history-item">
+                    <div class="history-info">
+                        <span class="history-title">${esc(r.title || r.url)}</span>
+                        <span class="history-meta">${size}${size && dur ? ' | ' : ''}${dur}${r.encryption ? ' | ' + esc(r.encryption) : ''}</span>
+                    </div>
+                    <span class="history-status ${statusClass}">${statusText}</span>
+                    <div class="history-actions">${actions}</div>
+                </div>`;
+            }).join('');
+        });
+    }
+
+    function deleteHistory(taskId) {
+        fetch('/api/history/' + taskId, { method: 'DELETE' }).then(() => loadHistory());
+    }
+
+    // ===== Preview =====
+    function previewVideo(taskId, filepath) {
+        const modal = document.getElementById('preview-modal');
+        const video = document.getElementById('preview-video');
+        const title = document.getElementById('preview-title');
+        video.src = '/api/preview/history/' + encodeURIComponent(filepath);
+        title.textContent = filepath.split(/[/\\]/).pop();
+        modal.classList.remove('hidden');
+        video.play();
+    }
+
+    function closePreview() {
+        const modal = document.getElementById('preview-modal');
+        const video = document.getElementById('preview-video');
+        video.pause();
+        video.src = '';
+        modal.classList.add('hidden');
+    }
+
+    // ===== Errors =====
+    function showFormError(msg) {
+        const el = document.getElementById('form-error');
+        el.textContent = msg;
+        el.classList.remove('hidden');
+    }
+
+    function hideFormError() {
+        document.getElementById('form-error').classList.add('hidden');
+    }
+
+    // ===== Keyboard =====
+    document.getElementById('url-input').addEventListener('keydown', function(e) {
+        if (e.key === 'Enter' && e.ctrlKey) {
+            e.preventDefault();
+            startDownload();
+        }
+    });
+
+    // ===== Init =====
+    loadSettings();
+    loadHistory();
+
+    // Poll tasks list
+    setInterval(() => {
+        fetch('/api/tasks').then(r => r.json()).then(tasks => {
+            tasks.forEach(t => updateTaskUI(t));
+        }).catch(() => {});
+    }, 3000);
+    </script>
+</body>
+</html>

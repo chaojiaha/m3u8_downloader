@@ -15,7 +15,7 @@
 
 ## 界面预览
 
-![界面截图](static/images/image1.png)
+![界面截图](./static/images/image1.png)
 
 ## 快速开始
 

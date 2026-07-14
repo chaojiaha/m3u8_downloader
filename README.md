@@ -38,7 +38,7 @@ sudo apt install ffmpeg
 ```bash
 git clone <仓库地址>
 cd m3u8_downloader
-pip install -r web/requirements.txt
+pip install -r requirements.txt
 ```
 
 ### 启动
@@ -65,6 +65,7 @@ python main.py
 ```
 m3u8_downloader/
 ├── main.py                 # 入口文件，启动 Web 服务
+├── requirements.txt    # Python 依赖
 ├── download_history.json   # 下载历史持久化存储
 ├── logs/                   # 任务日志目录
 ├── web/
@@ -79,7 +80,6 @@ m3u8_downloader/
 │   ├── task_manager.py     # 下载任务生命周期管理
 │   ├── history.py          # 下载历史 CRUD
 │   ├── logger.py           # 任务日志（文件 + SSE 推送）
-│   ├── requirements.txt    # Python 依赖
 │   ├── templates/
 │   │   └── index.html      # Web UI 页面
 │   └── static/
@@ -190,7 +190,7 @@ source .venv/bin/activate
 ### 3. 安装依赖
 
 ```bash
-pip install -r web/requirements.txt
+pip install -r requirements.txt
 ```
 
 可选依赖（更好的反爬能力）：
